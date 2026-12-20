@@ -24,11 +24,11 @@ os.chdir(BASE_DIR)
 DB_PATH = os.path.join(BASE_DIR, "dns_monitor.db")
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 
+
 def log_print(message, **kwargs):
     now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     kwargs['flush'] = True
     print(f"[{now}] {message}", **kwargs)
-
 
 
 # 執行系統指令並回傳結果 (例如: git version, ls, ps, df)
@@ -66,6 +66,7 @@ def write_local_file(path: str, content: str) -> str:
     except Exception as e:
         return f"寫入失敗: {str(e)}"
 
+
 def cmd_gemini(token, chat_id, user_states):
     user_states[chat_id] = {"type": "gemini"}
     api_key, model_id = get_model_config()
@@ -87,6 +88,7 @@ def cmd_gemini(token, chat_id, user_states):
     )
     send_tg_message(token, chat_id, guide_msg, reply_markup)
     return user_states
+
 
 def cmd_help(token, chat_id, user_states):
     help_msg = "🤖 *DNS 助理*\n📊 `/report` - 生成報表\n🔍 `/search` - 搜尋網域\n🤖 `/gemini` - Gemini\n🚫 `/cancel` - 取消操作"
@@ -164,22 +166,22 @@ def load_system_rules():
     host_env_path = base_path / "HOST_ENV.md"
     project_env_path = base_path / "ENV.md"
     rules = []
-    
+
     # 載入操作規範
     if host_env_path.exists():
         rules.append(f"### 操作規範 (HOST_ENV.md):\n{host_env_path.read_text(encoding='utf-8')}")
-    
+
     # 載入專案地圖
     if project_env_path.exists():
         rules.append(f"### 專案結構地圖 (ENV.md):\n{project_env_path.read_text(encoding='utf-8')}")
-        
+
     if not rules:
         return "你是一個專業的系統助理。"
-    
+
     return "\n\n".join(rules)
 
 
-def get_model_config(): 
+def get_model_config():
     try:
         with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
             config = json.load(f)
@@ -190,12 +192,13 @@ def get_model_config():
         log_print(f"get_model_config ❌ 讀取配置失敗: {e}")
         return None, "gemini-3.1-flash-lite-preview"
 
+
 def handle_command(token, chat_id, text, user_states):
     chat_id = str(chat_id)
     _, authorized_chats = get_bot_config()
     if chat_id not in authorized_chats:
         return user_states
-    
+
     cmd = text.split("@")[0].lower()
     if cmd in ["/gemini", "gemini"]:
         return cmd_gemini(token, chat_id, user_states)
@@ -211,11 +214,11 @@ def handle_command(token, chat_id, text, user_states):
     state = user_states.get(chat_id)
     if state:
         input_text = text.strip()
-        
+
         # --- Gemini 邏輯區塊 ---
         if state["type"] == "gemini":
             send_tg_message(token, chat_id, "⌛ Gemini 代理人正在執行任務...")
-            
+
             try:
                 # --- 第一階段：初始化 ---
                 api_key, model_id = get_model_config()
@@ -231,13 +234,13 @@ def handle_command(token, chat_id, text, user_states):
                         'system_instruction': f"請嚴格遵守以下操作規範：\n{load_system_rules()}"
                     }
                 )
-                
+
                 # --- 第二階段：傳送指令 ---
                 start_time = time.time()
                 response = chat.send_message(input_text)
                 end_time = time.time()
                 duration = end_time - start_time
-                
+
                 # 安全解析回覆內容
                 texts = [part.text for part in response.candidates[0].content.parts if hasattr(part, 'text') and part.text]
                 reply_text = "".join(texts) if texts else "AI 已完成操作，但未提供文字說明。"
@@ -254,7 +257,7 @@ def handle_command(token, chat_id, text, user_states):
                 # 統一捕捉所有階段的錯誤並回報給 Telegram
                 error_detail = f"❌ 執行失敗: {str(e)}"
                 user_states[chat_id] = {"type": ""}
-                log_print(f"handle_command DEBUG: {error_detail}") # 終端機也要留紀錄
+                log_print(f"handle_command DEBUG: {error_detail}")  # 終端機也要留紀錄
                 send_tg_message(token, chat_id, error_detail)
         # --- Gemini 區塊結束 ---
 
@@ -262,14 +265,14 @@ def handle_command(token, chat_id, text, user_states):
             send_tg_message(token, chat_id, f"⌛ 正在生成 `{input_text}` 報表...")
             subprocess.run([sys.executable, "analyzer.py", input_text, "--type", "both"])
             user_states[chat_id] = {"type": ""}
-            
+
         elif state["type"] == "search":
-            result, reply_markup = search_domain_stats(input_text) 
+            result, reply_markup = search_domain_stats(input_text)
             if result:
                 send_tg_message(token, chat_id, result, reply_markup)
             else:
                 send_tg_message(token, chat_id, f"❌ 找不到 `{input_text}`，請重試或輸入 `/cancel`：")
-                
+
     return user_states
 
 
@@ -277,6 +280,8 @@ def handle_callback(token, chat_id, callback_query, user_states):
     data = callback_query["data"]
     callback_id = callback_query["id"]
     chat_id = str(chat_id)
+    toast_text = None
+
     if data == "gemini":
         user_states = cmd_gemini(token, chat_id, user_states)
     if data == "search":
@@ -308,9 +313,9 @@ def handle_callback(token, chat_id, callback_query, user_states):
         period_val = period if period != "none" else None
         # 改為呼叫編輯模式 (is_edit=True, message_id=...)
         subprocess.run([
-            sys.executable, "analyzer.py", target_date, 
-            "--page", page_str, 
-            "--period", period_val or "", 
+            sys.executable, "analyzer.py", target_date,
+            "--page", page_str,
+            "--period", period_val or "",
             "--is_edit", str(callback_query["message"]["message_id"])
         ])
     if data == "help":
@@ -319,11 +324,78 @@ def handle_callback(token, chat_id, callback_query, user_states):
         user_states = cmd_report(token, chat_id, user_states)
     if data == "cancel":
         user_states = cmd_cancel(token, chat_id, user_states)
+
+    # --- 配額延長／維持封鎖按鈕處理 ---
+    if data.startswith("extend:") or data.startswith("deny:"):
+        _, authorized_chats = get_bot_config()
+        if chat_id in authorized_chats:
+            parts = data.split(":")
+            if len(parts) == 3:
+                action, group_name, mins_str = parts
+                try:
+                    mins = int(mins_str)
+                except ValueError:
+                    mins = 0
+                today_str = datetime.now().strftime("%Y-%m-%d")
+
+                if action == "extend" and mins > 0:
+                    conn = sqlite3.connect(DB_PATH, timeout=20)
+                    cur = conn.cursor()
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS quota_extensions (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            date_str TEXT NOT NULL,
+                            group_name TEXT NOT NULL,
+                            extra_minutes INTEGER NOT NULL,
+                            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        )
+                    """)
+                    cur.execute(
+                        "INSERT INTO quota_extensions (date_str, group_name, extra_minutes) VALUES (?, ?, ?)",
+                        (today_str, group_name, mins),
+                    )
+                    conn.commit()
+                    conn.close()
+
+                    reply_text = (
+                        f"✅ *已核准延長*\n\n"
+                        f"• 服務群組：`{group_name}`\n"
+                        f"• 延長時間：`+{mins}` 分鐘\n"
+                        f"• 狀態：預計 1 分鐘內恢復所有子網域連線。"
+                    )
+                    toast_text = f"已為 {group_name} 增加 {mins} 分鐘"
+                    log_print(f"handle_callback ✅ 核准延長 {group_name} +{mins} 分鐘")
+                else:
+                    reply_text = (
+                        f"🔒 *已維持封鎖*\n\n"
+                        f"• 服務群組：`{group_name}` 今日額度已結束。"
+                    )
+                    toast_text = "已維持封鎖狀態"
+                    log_print(f"handle_callback 🔒 維持封鎖 {group_name}")
+
+                # 更新原訊息並移除按鈕，避免重複點擊
+                try:
+                    requests.post(
+                        f"https://api.telegram.org/bot{token}/editMessageText",
+                        json={
+                            "chat_id": chat_id,
+                            "message_id": callback_query["message"]["message_id"],
+                            "text": reply_text,
+                            "parse_mode": "Markdown",
+                        },
+                        timeout=10,
+                    )
+                except Exception as e:
+                    log_print(f"handle_callback ❌ 更新配額訊息失敗: {e}")
+
     # ⚠️ 必須回傳 answer，手機端按鈕才不會一直轉圈圈
+    answer_payload = {"callback_query_id": callback_id}
+    if toast_text:
+        answer_payload["text"] = toast_text
     try:
         requests.post(
             f"https://api.telegram.org/bot{token}/answerCallbackQuery",
-            data={"callback_query_id": callback_id},
+            data=answer_payload,
             timeout=5,
         )
     except Exception as e:
@@ -338,11 +410,11 @@ def start_polling():
         log_print(f"start_polling 🚨 找不到 Token，程式結束。")
         sys.exit(1)
     log_print(f"start_polling 🤖 Bot 已啟動，工作目錄: {BASE_DIR}")
-    
+
     last_update_id = 0
     error_count = 0
     user_states = {}
-    
+
     try:
         resp = requests.get(f"https://api.telegram.org/bot{token}/getUpdates", params={"offset": -1}, timeout=10).json()
         if resp.get("ok") and resp.get("result"):
@@ -351,9 +423,9 @@ def start_polling():
             last_update_id = 0
     except:
         last_update_id = 0
-        
+
     log_print(f"start_polling 🤖 Bot 已啟動，起始 ID: {last_update_id}")
-    
+
     while True:
         try:
             url = f"https://api.telegram.org/bot{token}/getUpdates"

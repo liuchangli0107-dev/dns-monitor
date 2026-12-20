@@ -130,6 +130,73 @@ def ensure_schema(db_path=None, vacuum=False):
             """
         )
 
+        # ==========================================
+        # 域名使用時間控管 (quota_settings / quota_groups / quota_extensions / quota_notifications)
+        # ==========================================
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS quota_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        for k, v in (
+            ("global_enabled", "1"),
+            ("default_gap_threshold", "10"),
+            ("telegram_notify_enabled", "1"),
+        ):
+            cursor.execute(
+                "INSERT OR IGNORE INTO quota_settings (key, value) VALUES (?, ?)",
+                (k, v),
+            )
+
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS quota_groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_name TEXT UNIQUE NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                weekday_limit INTEGER NOT NULL DEFAULT 60,
+                weekend_limit INTEGER NOT NULL DEFAULT 120,
+                gap_threshold INTEGER NOT NULL DEFAULT 10,
+                domains_json TEXT NOT NULL DEFAULT '[]',
+                force_mode TEXT NOT NULL DEFAULT 'auto',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS quota_extensions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date_str TEXT NOT NULL,
+                group_name TEXT NOT NULL,
+                extra_minutes INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_quota_extensions_date_group ON quota_extensions(date_str, group_name)"
+        )
+
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS quota_notifications (
+                date_str TEXT NOT NULL,
+                group_name TEXT NOT NULL,
+                notified_limit INTEGER NOT NULL,
+                PRIMARY KEY (date_str, group_name, notified_limit)
+            )
+            """
+        )
+
         conn.commit()
 
         if vacuum:

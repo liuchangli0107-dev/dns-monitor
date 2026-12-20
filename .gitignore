@@ -2,7 +2,11 @@
 Corefile
 *.json
 *.db-journal
+*.db-wal
+*.db-shm
 *.db
+active_block.hosts
+active_block.conf
 *.sh
 *.sql
 *.pem
