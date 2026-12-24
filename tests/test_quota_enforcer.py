@@ -230,6 +230,25 @@ def test_sync_with_remote_pushes_pending_actions_and_applies_remote_state(tmp_pa
     assert updated_groups[0]["force_mode"] == "force_allow"
     assert updated_groups[0]["force_mode_date"] == "2026-12-24"
     assert quota_enforcer.get_extra_minutes_today(conn, "YouTube", "2026-12-24") == 30
+
+    # 本機標記 local_dirty=1 時，下次同步會攜帶 push_local 並於成功後清除旗標
+    conn.execute(
+        "INSERT OR REPLACE INTO quota_settings (key, value) VALUES ('local_dirty', '1')"
+    )
+    conn.commit()
+    ok2 = quota_enforcer.sync_with_remote(
+        conn,
+        "2026-12-24",
+        quota_enforcer.load_quota_settings(conn),
+        quota_enforcer.load_quota_groups(conn),
+        [],
+        {"count": 0, "domains": [], "corefile_mounted": True},
+        sync_cfg={"sync_url": "https://example.test/api/dns-quota/device-sync", "device_name": "Mac-A", "sync_token": ""},
+    )
+    assert ok2 is True
+    assert "push_local" in captured["json"]
+    dirty_val = conn.execute("SELECT value FROM quota_settings WHERE key = 'local_dirty'").fetchone()[0]
+    assert dirty_val == "0"
     conn.close()
 
 

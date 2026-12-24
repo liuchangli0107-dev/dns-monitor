@@ -437,6 +437,7 @@ def apply_remote_state_to_local_db(conn, remote_payload, today_str):
         ("telegram_notify_enabled", "1" if remote_settings.get("telegram_notify_enabled", True) else "0"),
         ("remote_revision", str(int(remote_payload.get("revision", 0)))),
         ("remote_bootstrapped", "1"),
+        ("local_dirty", "0"),
     ]
     for k, v in setting_pairs:
         cursor.execute(
@@ -521,10 +522,13 @@ def sync_with_remote(conn, today_str, settings, groups, usage_items, block_info,
         return False
 
     cursor = conn.cursor()
-    cursor.execute("SELECT key, value FROM quota_settings WHERE key IN ('remote_revision', 'remote_bootstrapped')")
+    cursor.execute(
+        "SELECT key, value FROM quota_settings WHERE key IN ('remote_revision', 'remote_bootstrapped', 'local_dirty')"
+    )
     meta = {row[0]: row[1] for row in cursor.fetchall()}
     client_revision = int(meta.get("remote_revision", "0") or 0)
     is_bootstrapped = meta.get("remote_bootstrapped") == "1"
+    is_local_dirty = meta.get("local_dirty") == "1"
 
     cursor.execute(
         "SELECT id, action, group_name, minutes, date_str FROM quota_pending_actions ORDER BY id ASC"
@@ -554,21 +558,25 @@ def sync_with_remote(conn, today_str, settings, groups, usage_items, block_info,
     if auth_blob:
         payload["auth"] = auth_blob
 
-    if not is_bootstrapped and groups:
+    if (not is_bootstrapped and groups) or is_local_dirty:
         cursor.execute(
             "SELECT group_name, COALESCE(SUM(extra_minutes), 0) FROM quota_extensions WHERE date_str = ? GROUP BY group_name",
             (today_str,),
         )
-        boot_ext = [
+        local_ext = [
             {"group_name": row[0], "extra_minutes": int(row[1])}
             for row in cursor.fetchall()
             if int(row[1]) != 0
         ]
-        payload["bootstrap"] = {
+        snapshot = {
             "settings": settings,
             "groups": groups,
-            "extensions": boot_ext,
+            "extensions": local_ext,
         }
+        if not is_bootstrapped and groups:
+            payload["bootstrap"] = snapshot
+        if is_local_dirty:
+            payload["push_local"] = snapshot
 
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if sync_token:
