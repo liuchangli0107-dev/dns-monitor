@@ -1,6 +1,8 @@
+import base64
 import json
 import os
 import sqlite3
+import time
 from datetime import datetime
 from pathlib import Path
 import requests
@@ -10,6 +12,9 @@ from init_db import ensure_schema
 # ================= 設定常數 =================
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "quota_config.json"
+APP_CONFIG_FILE = BASE_DIR / "config.json"
+PUBLIC_KEY_FILE = BASE_DIR / "public.pem"
+COREFILE_PATH = BASE_DIR / "Corefile"
 STATIC_BLACKLIST_FILE = BASE_DIR / "my_blacklist.txt"
 BLOCK_FILE = BASE_DIR / "active_block.hosts"  # 請與 Corefile 中 hosts 指向的路徑一致
 BLOCK_CONF_FILE = BASE_DIR / "active_block.conf"  # 供 Corefile `import active_block.conf` 萬用字元 NXDOMAIN 攔截
@@ -340,6 +345,307 @@ def write_block_conf_atomically(blocked_patterns, header_comment):
     os.replace(tmp_file, BLOCK_CONF_FILE)
 
 
+def resolve_remote_quota_sync_config():
+    """從 config.json 與 devices 表解析遠端時間控管同步 URL、裝置名稱與選用 Token。"""
+    app_cfg = {}
+    if APP_CONFIG_FILE.exists():
+        try:
+            with open(APP_CONFIG_FILE, "r", encoding="utf-8") as f:
+                app_cfg = json.load(f)
+        except Exception as e:
+            print(f"[SYNC] 讀取 config.json 失敗: {e}")
+
+    sync_url = str(app_cfg.get("quota_sync_url") or "").strip()
+    if not sync_url:
+        store_url = str(app_cfg.get("store_url") or "").strip().rstrip("/")
+        if store_url.endswith("/api/dns"):
+            sync_url = store_url[: -len("/api/dns")] + "/api/dns-quota/device-sync"
+        elif store_url:
+            sync_url = f"{store_url}/quota/device-sync"
+
+    device_name = str(app_cfg.get("device_name") or "").strip()
+    if not device_name or device_name.startswith("YOUR_"):
+        try:
+            dev_cfg = get_device_config()
+            candidate = str(dev_cfg.get("device_name") or "").strip()
+            if candidate and not candidate.startswith("YOUR_"):
+                device_name = candidate
+        except Exception:
+            pass
+
+    sync_token = str(
+        os.environ.get("QUOTA_SYNC_TOKEN") or app_cfg.get("quota_sync_token") or ""
+    ).strip()
+
+    return {
+        "sync_url": sync_url,
+        "device_name": device_name,
+        "sync_token": sync_token,
+    }
+
+
+def build_rsa_auth_envelope(device_name):
+    """使用現有 public.pem 產生 RSA-OAEP 驗證信封（與 scheduler.py 相同金鑰對）。"""
+    if not device_name or not PUBLIC_KEY_FILE.exists():
+        return None
+    try:
+        from Crypto.Cipher import PKCS1_OAEP
+        from Crypto.Hash import SHA1
+        from Crypto.PublicKey import RSA
+
+        recipient_key = RSA.import_key(PUBLIC_KEY_FILE.read_bytes())
+        cipher = PKCS1_OAEP.new(key=recipient_key, hashAlgo=SHA1)
+        envelope = json.dumps(
+            {"device_name": device_name, "ts": int(time.time())},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return base64.b64encode(cipher.encrypt(envelope)).decode("utf-8")
+    except Exception as e:
+        print(f"[SYNC] 產生 RSA 驗證信封失敗: {e}")
+        return None
+
+
+def is_corefile_mounted():
+    if not COREFILE_PATH.exists():
+        return False
+    try:
+        return "active_block.hosts" in COREFILE_PATH.read_text(encoding="utf-8")
+    except Exception:
+        return False
+
+
+def apply_remote_state_to_local_db(conn, remote_payload, today_str):
+    """將遠端回傳的 settings / groups / 今日 extensions 原子同步寫入本機 dns_monitor.db。"""
+    cursor = conn.cursor()
+
+    remote_settings = remote_payload.get("settings") or {}
+    setting_pairs = [
+        ("global_enabled", "1" if remote_settings.get("global_enabled", True) else "0"),
+        ("default_gap_threshold", str(int(remote_settings.get("default_gap_threshold", DEFAULT_GAP_THRESHOLD)))),
+        ("telegram_notify_enabled", "1" if remote_settings.get("telegram_notify_enabled", True) else "0"),
+        ("remote_revision", str(int(remote_payload.get("revision", 0)))),
+        ("remote_bootstrapped", "1"),
+    ]
+    for k, v in setting_pairs:
+        cursor.execute(
+            """
+            INSERT INTO quota_settings (key, value, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+            """,
+            (k, v),
+        )
+
+    remote_groups = remote_payload.get("groups")
+    if isinstance(remote_groups, list):
+        keep_names = []
+        for idx, g in enumerate(remote_groups):
+            g_name = str(g.get("group_name") or "").strip()
+            if not g_name:
+                continue
+            keep_names.append(g_name)
+            domains = [str(d).strip().lower() for d in (g.get("domains") or []) if str(d).strip()]
+            f_mode = g.get("force_mode") or "auto"
+            f_date = g.get("force_mode_date") if f_mode == "force_allow" else None
+            cursor.execute(
+                """
+                INSERT INTO quota_groups (
+                    group_name, enabled, weekday_limit, weekend_limit,
+                    gap_threshold, domains_json, force_mode, force_mode_date, sort_order, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(group_name) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    weekday_limit = excluded.weekday_limit,
+                    weekend_limit = excluded.weekend_limit,
+                    gap_threshold = excluded.gap_threshold,
+                    domains_json = excluded.domains_json,
+                    force_mode = excluded.force_mode,
+                    force_mode_date = excluded.force_mode_date,
+                    sort_order = excluded.sort_order,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    g_name,
+                    1 if g.get("enabled", True) else 0,
+                    int(g.get("weekday_limit", 60)),
+                    int(g.get("weekend_limit", 120)),
+                    int(g.get("gap_threshold", DEFAULT_GAP_THRESHOLD)),
+                    json.dumps(domains, ensure_ascii=False),
+                    f_mode,
+                    f_date,
+                    int(g.get("sort_order", idx)),
+                ),
+            )
+
+        if keep_names:
+            placeholders = ",".join("?" for _ in keep_names)
+            cursor.execute(f"DELETE FROM quota_groups WHERE group_name NOT IN ({placeholders})", keep_names)
+        else:
+            cursor.execute("DELETE FROM quota_groups")
+
+    remote_extensions = remote_payload.get("extensions")
+    if isinstance(remote_extensions, list):
+        cursor.execute("DELETE FROM quota_extensions WHERE date_str = ?", (today_str,))
+        for ext in remote_extensions:
+            g_name = str(ext.get("group_name") or "").strip()
+            mins = int(ext.get("extra_minutes") or 0)
+            if g_name and mins != 0:
+                cursor.execute(
+                    "INSERT INTO quota_extensions (date_str, group_name, extra_minutes) VALUES (?, ?, ?)",
+                    (today_str, g_name, mins),
+                )
+
+    conn.commit()
+
+
+def sync_with_remote(conn, today_str, settings, groups, usage_items, block_info, sync_cfg=None):
+    """與遠端 Cloud Run 進行雙向同步；若離線或逾時則安全降級沿用本機規則。"""
+    cfg = sync_cfg if sync_cfg is not None else resolve_remote_quota_sync_config()
+    sync_url = cfg.get("sync_url", "")
+    device_name = cfg.get("device_name", "")
+    sync_token = cfg.get("sync_token", "")
+
+    if not sync_url or not device_name:
+        return False
+
+    cursor = conn.cursor()
+    cursor.execute("SELECT key, value FROM quota_settings WHERE key IN ('remote_revision', 'remote_bootstrapped')")
+    meta = {row[0]: row[1] for row in cursor.fetchall()}
+    client_revision = int(meta.get("remote_revision", "0") or 0)
+    is_bootstrapped = meta.get("remote_bootstrapped") == "1"
+
+    cursor.execute(
+        "SELECT id, action, group_name, minutes, date_str FROM quota_pending_actions ORDER BY id ASC"
+    )
+    pending_rows = cursor.fetchall()
+    pending_ids = [row[0] for row in pending_rows]
+    actions = [
+        {
+            "action": row[1],
+            "group_name": row[2],
+            "minutes": int(row[3]),
+            "date_str": row[4],
+        }
+        for row in pending_rows
+    ]
+
+    payload = {
+        "device_name": device_name,
+        "date": today_str,
+        "client_revision": client_revision,
+        "usage": usage_items,
+        "block_file": block_info,
+        "actions": actions,
+    }
+
+    auth_blob = build_rsa_auth_envelope(device_name)
+    if auth_blob:
+        payload["auth"] = auth_blob
+
+    if not is_bootstrapped and groups:
+        cursor.execute(
+            "SELECT group_name, COALESCE(SUM(extra_minutes), 0) FROM quota_extensions WHERE date_str = ? GROUP BY group_name",
+            (today_str,),
+        )
+        boot_ext = [
+            {"group_name": row[0], "extra_minutes": int(row[1])}
+            for row in cursor.fetchall()
+            if int(row[1]) != 0
+        ]
+        payload["bootstrap"] = {
+            "settings": settings,
+            "groups": groups,
+            "extensions": boot_ext,
+        }
+
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if sync_token:
+        headers["X-Quota-Sync-Token"] = sync_token
+
+    try:
+        resp = requests.post(sync_url, json=payload, headers=headers, timeout=6)
+        if resp.status_code != 200:
+            print(f"[SYNC] 遠端同步回傳 HTTP {resp.status_code}: {resp.text[:200]}")
+            return False
+
+        data = resp.json()
+        if not data.get("ok"):
+            print(f"[SYNC] 遠端同步回應異常: {data}")
+            return False
+
+        if pending_ids:
+            placeholders = ",".join("?" for _ in pending_ids)
+            cursor.execute(f"DELETE FROM quota_pending_actions WHERE id IN ({placeholders})", pending_ids)
+            conn.commit()
+
+        apply_remote_state_to_local_db(conn, data, today_str)
+        print(f"[SYNC] 遠端同步完成 ({device_name}, r{data.get('revision', 0)})")
+        return True
+    except Exception as e:
+        print(f"[SYNC] 遠端無法連線，沿用本機規則 ({e})")
+        return False
+
+
+def evaluate_groups_and_collect_blocks(conn, settings, quota_groups, today_str, today_start, is_weekend, allow_notify=True):
+    all_blocked_domains = set()
+    all_blocked_patterns = set()
+    usage_items = []
+
+    if not settings["global_enabled"]:
+        for group in quota_groups:
+            gap_threshold = group["gap_threshold"] or settings["default_gap_threshold"]
+            used = get_group_session_minutes(conn, group["domains"], today_start, gap_threshold)
+            usage_items.append({"group_name": group["group_name"], "used_minutes": used, "is_blocked": False})
+        return all_blocked_domains, all_blocked_patterns, usage_items
+
+    for group in quota_groups:
+        group_name = group["group_name"]
+        patterns = group["domains"]
+        gap_threshold = group["gap_threshold"] or settings["default_gap_threshold"]
+        used = get_group_session_minutes(conn, patterns, today_start, gap_threshold)
+
+        if not group["enabled"]:
+            if allow_notify:
+                print(f"[{group_name}] 已停用（略過控管）")
+            usage_items.append({"group_name": group_name, "used_minutes": used, "is_blocked": False})
+            continue
+
+        base_limit = group["weekend_limit"] if is_weekend else group["weekday_limit"]
+        extra = get_extra_minutes_today(conn, group_name, today_str)
+        total_limit = max(0, base_limit + extra)
+        force_mode = group["force_mode"]
+        if force_mode == "force_allow" and group.get("force_mode_date") != today_str:
+            force_mode = "auto"
+
+        if allow_notify:
+            print(
+                f"[{group_name}] 模式:{force_mode} | 已用: {used} / 總上限: {total_limit} 分鐘 "
+                f"(基礎 {base_limit} + 延長 {extra})"
+            )
+
+        should_block = False
+        should_notify = False
+        if force_mode == "force_block":
+            should_block = True
+        elif force_mode == "force_allow":
+            should_block = False
+        else:
+            if used >= total_limit:
+                should_block = True
+                should_notify = allow_notify and settings["telegram_notify_enabled"]
+
+        usage_items.append({"group_name": group_name, "used_minutes": used, "is_blocked": should_block})
+
+        if should_block:
+            domains_to_block = get_domains_to_block(conn, patterns)
+            all_blocked_domains.update(domains_to_block)
+            all_blocked_patterns.update(patterns)
+            if should_notify:
+                send_telegram_alert(conn, group_name, used, total_limit, today_str)
+
+    return all_blocked_domains, all_blocked_patterns, usage_items
+
+
 def main():
     now = datetime.now()
     today_str = now.strftime("%Y-%m-%d")
@@ -355,9 +661,22 @@ def main():
         print(f"[DAILY RESET] 已將 {reset_count} 個跨日「今日放行」群組恢復為自動計時")
 
     settings = load_quota_settings(conn)
-    all_blocked_domains = set()
-    all_blocked_patterns = set()
+    quota_groups = load_quota_groups(conn)
 
+    # 1. 先計算本機目前用量與封鎖清單，並與遠端雙向同步（離線時自動降級）
+    pre_domains, _, pre_usage = evaluate_groups_and_collect_blocks(
+        conn, settings, quota_groups, today_str, today_start, is_weekend, allow_notify=False
+    )
+    block_info = {
+        "count": len(pre_domains),
+        "domains": sorted(pre_domains)[:200],
+        "corefile_mounted": is_corefile_mounted(),
+    }
+    if sync_with_remote(conn, today_str, settings, quota_groups, pre_usage, block_info):
+        settings = load_quota_settings(conn)
+        quota_groups = load_quota_groups(conn)
+
+    # 2. 依最新規則（遠端或本機快取）執行實際封鎖與 Telegram 通知
     if not settings["global_enabled"]:
         print(f"[GLOBAL] 全域域名時間控管已暫停 ({now.strftime('%Y-%m-%d %H:%M:%S')})")
         conn.close()
@@ -366,46 +685,9 @@ def main():
         write_block_conf_atomically([], header)
         return
 
-    quota_groups = load_quota_groups(conn)
-    for group in quota_groups:
-        group_name = group["group_name"]
-        patterns = group["domains"]
-
-        if not group["enabled"]:
-            print(f"[{group_name}] 已停用（略過控管）")
-            continue
-
-        base_limit = group["weekend_limit"] if is_weekend else group["weekday_limit"]
-        gap_threshold = group["gap_threshold"] or settings["default_gap_threshold"]
-        used = get_group_session_minutes(conn, patterns, today_start, gap_threshold)
-        extra = get_extra_minutes_today(conn, group_name, today_str)
-        total_limit = max(0, base_limit + extra)
-        force_mode = group["force_mode"]
-        if force_mode == "force_allow" and group.get("force_mode_date") != today_str:
-            force_mode = "auto"
-
-        print(
-            f"[{group_name}] 模式:{force_mode} | 已用: {used} / 總上限: {total_limit} 分鐘 "
-            f"(基礎 {base_limit} + 延長 {extra})"
-        )
-
-        should_block = False
-        should_notify = False
-        if force_mode == "force_block":
-            should_block = True
-        elif force_mode == "force_allow":
-            should_block = False
-        else:
-            if used >= total_limit:
-                should_block = True
-                should_notify = settings["telegram_notify_enabled"]
-
-        if should_block:
-            domains_to_block = get_domains_to_block(conn, patterns)
-            all_blocked_domains.update(domains_to_block)
-            all_blocked_patterns.update(patterns)
-            if should_notify:
-                send_telegram_alert(conn, group_name, used, total_limit, today_str)
+    all_blocked_domains, all_blocked_patterns, _ = evaluate_groups_and_collect_blocks(
+        conn, settings, quota_groups, today_str, today_start, is_weekend, allow_notify=True
+    )
 
     conn.close()
     header = f"Auto-generated at {now.strftime('%Y-%m-%d %H:%M:%S')}"

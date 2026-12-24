@@ -136,5 +136,100 @@ def test_bot_apply_quota_action_allow_today_and_reset_auto(tmp_path):
         "SELECT force_mode, force_mode_date FROM quota_groups WHERE group_name = 'YouTube'"
     ).fetchone()
     assert row_reset == ("auto", None)
+    pending = conn.execute("SELECT action, group_name FROM quota_pending_actions ORDER BY id").fetchall()
+    assert pending == [
+        ("allow_today", "YouTube"),
+        ("allow_today", "YouTube"),
+        ("reset_auto", "YouTube"),
+    ]
     conn.close()
+
+
+def test_sync_with_remote_pushes_pending_actions_and_applies_remote_state(tmp_path, monkeypatch):
+    import quota_enforcer
+
+    db_path = tmp_path / "sync_quota.db"
+    ensure_schema(str(db_path))
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        INSERT INTO quota_groups (
+            group_name, enabled, weekday_limit, weekend_limit,
+            gap_threshold, domains_json, force_mode, force_mode_date, sort_order
+        ) VALUES ('YouTube', 1, 45, 120, 10, '["*.youtube.com"]', 'auto', NULL, 0)
+        """
+    )
+    conn.execute(
+        "INSERT INTO quota_pending_actions (action, group_name, minutes, date_str) VALUES ('extend', 'YouTube', 30, '2026-12-24')"
+    )
+    conn.commit()
+
+    captured = {}
+
+    class DummyResp:
+        status_code = 200
+        text = "ok"
+
+        def json(self):
+            return {
+                "ok": True,
+                "device_name": "Mac-A",
+                "revision": 7,
+                "settings": {
+                    "global_enabled": True,
+                    "default_gap_threshold": 8,
+                    "telegram_notify_enabled": False,
+                },
+                "groups": [
+                    {
+                        "group_name": "YouTube",
+                        "enabled": True,
+                        "weekday_limit": 25,
+                        "weekend_limit": 90,
+                        "gap_threshold": 8,
+                        "domains": ["*.youtube.com", "youtu.be"],
+                        "force_mode": "force_allow",
+                        "force_mode_date": "2026-12-24",
+                        "sort_order": 0,
+                    }
+                ],
+                "extensions": [
+                    {"group_name": "YouTube", "extra_minutes": 30}
+                ],
+            }
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        captured["url"] = url
+        captured["json"] = json
+        return DummyResp()
+
+    monkeypatch.setattr(quota_enforcer.requests, "post", fake_post)
+    monkeypatch.setattr(quota_enforcer, "build_rsa_auth_envelope", lambda dev: "fake-rsa")
+
+    settings = quota_enforcer.load_quota_settings(conn)
+    groups = quota_enforcer.load_quota_groups(conn)
+    ok = quota_enforcer.sync_with_remote(
+        conn,
+        "2026-12-24",
+        settings,
+        groups,
+        [{"group_name": "YouTube", "used_minutes": 10.0, "is_blocked": False}],
+        {"count": 0, "domains": [], "corefile_mounted": True},
+        sync_cfg={"sync_url": "https://example.test/api/dns-quota/device-sync", "device_name": "Mac-A", "sync_token": ""},
+    )
+    assert ok is True
+    assert captured["json"]["actions"][0]["action"] == "extend"
+    assert "bootstrap" in captured["json"]
+
+    # 待同步動作已清除
+    assert conn.execute("SELECT COUNT(*) FROM quota_pending_actions").fetchone()[0] == 0
+
+    # 本機規則與延長時間已套用遠端最新狀態
+    updated_groups = quota_enforcer.load_quota_groups(conn)
+    assert updated_groups[0]["weekday_limit"] == 25
+    assert updated_groups[0]["force_mode"] == "force_allow"
+    assert updated_groups[0]["force_mode_date"] == "2026-12-24"
+    assert quota_enforcer.get_extra_minutes_today(conn, "YouTube", "2026-12-24") == 30
+    conn.close()
+
 

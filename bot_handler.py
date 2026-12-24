@@ -130,6 +130,10 @@ def apply_quota_action(db_path, action, group_name, mins=0, today_str=None):
             "INSERT INTO quota_extensions (date_str, group_name, extra_minutes) VALUES (?, ?, ?)",
             (today_str, group_name, mins),
         )
+        cur.execute(
+            "INSERT INTO quota_pending_actions (action, group_name, minutes, date_str) VALUES (?, ?, ?, ?)",
+            ("extend", group_name, mins, today_str),
+        )
         conn.commit()
         conn.close()
         return (
@@ -155,6 +159,11 @@ def apply_quota_action(db_path, action, group_name, mins=0, today_str=None):
             (today_str, group_name),
         )
         updated = cur.rowcount
+        if updated > 0:
+            cur.execute(
+                "INSERT INTO quota_pending_actions (action, group_name, minutes, date_str) VALUES (?, ?, ?, ?)",
+                ("allow_today", group_name, 0, today_str),
+            )
         conn.commit()
         conn.close()
         if updated == 0:
@@ -186,6 +195,11 @@ def apply_quota_action(db_path, action, group_name, mins=0, today_str=None):
             (group_name,),
         )
         updated = cur.rowcount
+        if updated > 0:
+            cur.execute(
+                "INSERT INTO quota_pending_actions (action, group_name, minutes, date_str) VALUES (?, ?, ?, ?)",
+                ("reset_auto", group_name, 0, today_str),
+            )
         conn.commit()
         conn.close()
         if updated == 0:

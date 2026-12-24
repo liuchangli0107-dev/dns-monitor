@@ -212,6 +212,19 @@ def ensure_schema(db_path=None, vacuum=False):
             """
         )
 
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS quota_pending_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                action TEXT NOT NULL,
+                group_name TEXT NOT NULL,
+                minutes INTEGER NOT NULL DEFAULT 0,
+                date_str TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
         conn.commit()
 
         if vacuum:
