@@ -91,7 +91,14 @@ def cmd_gemini(token, chat_id, user_states):
 
 
 def cmd_help(token, chat_id, user_states):
-    help_msg = "🤖 *DNS 助理*\n📊 `/report` - 生成報表\n🔍 `/search` - 搜尋網域\n🤖 `/gemini` - Gemini\n🚫 `/cancel` - 取消操作"
+    help_msg = (
+        "🤖 *DNS 助理*\n"
+        "📊 `/report` - 生成報表\n"
+        "🔍 `/search` - 搜尋網域\n"
+        "⏱️ `/quota` - 時間控管 / 今日放行\n"
+        "🤖 `/gemini` - Gemini\n"
+        "🚫 `/cancel` - 取消操作"
+    )
     reply_markup = {
         "inline_keyboard": [
             [
@@ -99,12 +106,188 @@ def cmd_help(token, chat_id, user_states):
                 {"text": "🔍 搜尋網域", "callback_data": "search"},
             ],
             [
+                {"text": "⏱️ 時間控管", "callback_data": "quota"},
                 {"text": "🤖 Gemini", "callback_data": "gemini"},
+            ],
+            [
                 {"text": "🚫 取消操作", "callback_data": "cancel"},
             ],
         ]
     }
     send_tg_message(token, chat_id, help_msg, reply_markup)
+    return user_states
+
+
+def apply_quota_action(db_path, action, group_name, mins=0, today_str=None):
+    """套用 Telegram 配額操作（extend / allow_today / reset_auto / deny）。"""
+    today_str = today_str or datetime.now().strftime("%Y-%m-%d")
+    ensure_schema(db_path)
+
+    if action == "extend" and mins > 0:
+        conn = sqlite3.connect(db_path, timeout=20)
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO quota_extensions (date_str, group_name, extra_minutes) VALUES (?, ?, ?)",
+            (today_str, group_name, mins),
+        )
+        conn.commit()
+        conn.close()
+        return (
+            f"✅ *已核准延長*\n\n"
+            f"• 服務群組：`{group_name}`\n"
+            f"• 延長時間：`+{mins}` 分鐘\n"
+            f"• 狀態：已觸發同步，預計數秒內恢復連線。",
+            f"已為 {group_name} 增加 {mins} 分鐘",
+            True,
+        )
+
+    if action == "allow_today":
+        conn = sqlite3.connect(db_path, timeout=20)
+        cur = conn.cursor()
+        cur.execute(
+            """
+            UPDATE quota_groups
+            SET force_mode = 'force_allow',
+                force_mode_date = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE group_name = ?
+            """,
+            (today_str, group_name),
+        )
+        updated = cur.rowcount
+        conn.commit()
+        conn.close()
+        if updated == 0:
+            return (
+                f"⚠️ 找不到服務群組 `{group_name}`，未變更任何規則。",
+                f"找不到群組 {group_name}",
+                False,
+            )
+        return (
+            f"🔓 *已核准今日放行*\n\n"
+            f"• 服務群組：`{group_name}`\n"
+            f"• 生效日期：`{today_str}`（隔日自動恢復計時）\n"
+            f"• 狀態：已觸發同步，預計數秒內恢復連線。",
+            f"{group_name} 今日放行已生效",
+            True,
+        )
+
+    if action == "reset_auto":
+        conn = sqlite3.connect(db_path, timeout=20)
+        cur = conn.cursor()
+        cur.execute(
+            """
+            UPDATE quota_groups
+            SET force_mode = 'auto',
+                force_mode_date = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE group_name = ?
+            """,
+            (group_name,),
+        )
+        updated = cur.rowcount
+        conn.commit()
+        conn.close()
+        if updated == 0:
+            return (
+                f"⚠️ 找不到服務群組 `{group_name}`，未變更任何規則。",
+                f"找不到群組 {group_name}",
+                False,
+            )
+        return (
+            f"⏱️ *已恢復自動計時*\n\n"
+            f"• 服務群組：`{group_name}`\n"
+            f"• 狀態：已恢復為自動計時控管並觸發同步。",
+            f"{group_name} 已恢復自動計時",
+            True,
+        )
+
+    return (
+        f"🔒 *已維持封鎖*\n\n"
+        f"• 服務群組：`{group_name}` 今日額度已結束。",
+        "已維持封鎖狀態",
+        False,
+    )
+
+
+def trigger_quota_enforcer_async():
+    """在背景立即執行 quota_enforcer.py，讓放行／延長數秒內生效。"""
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.join(BASE_DIR, "quota_enforcer.py")],
+            cwd=BASE_DIR,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as e:
+        log_print(f"trigger_quota_enforcer_async ❌ 啟動失敗: {e}")
+
+
+def cmd_quota(token, chat_id, user_states):
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    ensure_schema(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=20)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        UPDATE quota_groups
+        SET force_mode = 'auto',
+            force_mode_date = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE force_mode = 'force_allow'
+          AND (force_mode_date IS NULL OR force_mode_date != ?)
+        """,
+        (today_str,),
+    )
+    if cur.rowcount > 0:
+        conn.commit()
+
+    cur.execute(
+        """
+        SELECT group_name, enabled, force_mode, force_mode_date
+        FROM quota_groups
+        ORDER BY sort_order ASC, id ASC
+        """
+    )
+    rows = cur.fetchall()
+    conn.close()
+
+    if not rows:
+        send_tg_message(token, chat_id, "⏱️ 目前尚未設定任何時間控管群組。")
+        return user_states
+
+    lines = [f"⏱️ *域名時間控管（{today_str}）*\n"]
+    buttons = []
+    for group_name, enabled, force_mode, force_mode_date in rows:
+        if not enabled:
+            status_label = "⚪ 已停用"
+            lines.append(f"• `{group_name}`：{status_label}")
+            continue
+
+        if force_mode == "force_allow" and force_mode_date == today_str:
+            status_label = "🔓 今日放行"
+            buttons.append([
+                {"text": f"⏱️ {group_name} 恢復自動計時", "callback_data": f"reset_auto:{group_name}:0"},
+            ])
+        elif force_mode == "force_block":
+            status_label = "🔒 強制封鎖"
+            buttons.append([
+                {"text": f"🔓 {group_name} 今日放行", "callback_data": f"allow_today:{group_name}:0"},
+            ])
+        else:
+            status_label = "🟢 自動計時"
+            buttons.append([
+                {"text": f"🔓 {group_name} 今日放行", "callback_data": f"allow_today:{group_name}:0"},
+            ])
+        lines.append(f"• `{group_name}`：{status_label}")
+
+    buttons.append([{"text": "🤖 操作說明", "callback_data": "help"}])
+    send_tg_message(
+        token,
+        chat_id,
+        "\n".join(lines),
+        {"inline_keyboard": buttons},
+    )
     return user_states
 
 
@@ -210,6 +393,8 @@ def handle_command(token, chat_id, text, user_states):
         return cmd_report(token, chat_id, user_states)
     if cmd in ["/search", "搜尋"]:
         return cmd_search(token, chat_id, user_states)
+    if cmd in ["/quota", "時間控管", "放行"]:
+        return cmd_quota(token, chat_id, user_states)
 
     state = user_states.get(chat_id)
     if state:
@@ -322,11 +507,13 @@ def handle_callback(token, chat_id, callback_query, user_states):
         user_states = cmd_help(token, chat_id, user_states)
     if data == "report":
         user_states = cmd_report(token, chat_id, user_states)
+    if data == "quota":
+        user_states = cmd_quota(token, chat_id, user_states)
     if data == "cancel":
         user_states = cmd_cancel(token, chat_id, user_states)
 
-    # --- 配額延長／維持封鎖按鈕處理 ---
-    if data.startswith("extend:") or data.startswith("deny:"):
+    # --- 配額延長／今日放行／恢復自動計時／維持封鎖按鈕處理 ---
+    if data.startswith(("extend:", "allow_today:", "reset_auto:", "deny:")):
         _, authorized_chats = get_bot_config()
         if chat_id in authorized_chats:
             parts = data.split(":")
@@ -338,40 +525,12 @@ def handle_callback(token, chat_id, callback_query, user_states):
                     mins = 0
                 today_str = datetime.now().strftime("%Y-%m-%d")
 
-                if action == "extend" and mins > 0:
-                    conn = sqlite3.connect(DB_PATH, timeout=20)
-                    cur = conn.cursor()
-                    cur.execute("""
-                        CREATE TABLE IF NOT EXISTS quota_extensions (
-                            id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            date_str TEXT NOT NULL,
-                            group_name TEXT NOT NULL,
-                            extra_minutes INTEGER NOT NULL,
-                            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                        )
-                    """)
-                    cur.execute(
-                        "INSERT INTO quota_extensions (date_str, group_name, extra_minutes) VALUES (?, ?, ?)",
-                        (today_str, group_name, mins),
-                    )
-                    conn.commit()
-                    conn.close()
-
-                    reply_text = (
-                        f"✅ *已核准延長*\n\n"
-                        f"• 服務群組：`{group_name}`\n"
-                        f"• 延長時間：`+{mins}` 分鐘\n"
-                        f"• 狀態：預計 1 分鐘內恢復所有子網域連線。"
-                    )
-                    toast_text = f"已為 {group_name} 增加 {mins} 分鐘"
-                    log_print(f"handle_callback ✅ 核准延長 {group_name} +{mins} 分鐘")
-                else:
-                    reply_text = (
-                        f"🔒 *已維持封鎖*\n\n"
-                        f"• 服務群組：`{group_name}` 今日額度已結束。"
-                    )
-                    toast_text = "已維持封鎖狀態"
-                    log_print(f"handle_callback 🔒 維持封鎖 {group_name}")
+                reply_text, toast_text, should_sync = apply_quota_action(
+                    DB_PATH, action, group_name, mins, today_str
+                )
+                log_print(f"handle_callback 配額操作 {action} {group_name} ({mins})")
+                if should_sync:
+                    trigger_quota_enforcer_async()
 
                 # 更新原訊息並移除按鈕，避免重複點擊
                 try:

@@ -164,12 +164,27 @@ def ensure_schema(db_path=None, vacuum=False):
                 gap_threshold INTEGER NOT NULL DEFAULT 10,
                 domains_json TEXT NOT NULL DEFAULT '[]',
                 force_mode TEXT NOT NULL DEFAULT 'auto',
+                force_mode_date TEXT DEFAULT NULL,
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
+
+        cursor.execute("PRAGMA table_info(quota_groups)")
+        qg_cols = [row[1] for row in cursor.fetchall()]
+        if qg_cols and "force_mode_date" not in qg_cols:
+            cursor.execute("ALTER TABLE quota_groups ADD COLUMN force_mode_date TEXT DEFAULT NULL")
+            cursor.execute(
+                """
+                UPDATE quota_groups
+                SET force_mode_date = date(updated_at, 'localtime')
+                WHERE force_mode = 'force_allow'
+                  AND force_mode_date IS NULL
+                  AND updated_at IS NOT NULL
+                """
+            )
 
         cursor.execute(
             """

@@ -69,12 +69,31 @@ def load_quota_settings(conn):
     }
 
 
+def reset_expired_force_allow(conn, today_str):
+    """「今日放行 (force_allow)」僅限當日有效，跨日後自動恢復為自動計時 (auto)。"""
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        UPDATE quota_groups
+        SET force_mode = 'auto',
+            force_mode_date = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE force_mode = 'force_allow'
+          AND (force_mode_date IS NULL OR force_mode_date != ?)
+        """,
+        (today_str,),
+    )
+    if cursor.rowcount > 0:
+        conn.commit()
+    return cursor.rowcount
+
+
 def load_quota_groups(conn):
     cursor = conn.cursor()
     cursor.execute(
         """
         SELECT id, group_name, enabled, weekday_limit, weekend_limit,
-               gap_threshold, domains_json, force_mode, sort_order
+               gap_threshold, domains_json, force_mode, force_mode_date, sort_order
         FROM quota_groups
         ORDER BY sort_order ASC, id ASC
         """
@@ -97,7 +116,8 @@ def load_quota_groups(conn):
                 "gap_threshold": int(row[5]),
                 "domains": [str(d).strip().lower() for d in domains if str(d).strip()],
                 "force_mode": row[7] or "auto",
-                "sort_order": int(row[8]),
+                "force_mode_date": row[8],
+                "sort_order": int(row[9]),
             }
         )
     return groups
@@ -246,6 +266,7 @@ def send_telegram_alert(conn, group_name, used_mins, current_limit, today_str):
                     {"text": "➕ 60 分鐘", "callback_data": f"extend:{group_name}:60"},
                 ],
                 [
+                    {"text": "🔓 今日放行", "callback_data": f"allow_today:{group_name}:0"},
                     {"text": "🔒 維持封鎖", "callback_data": f"deny:{group_name}:0"},
                 ],
             ]
@@ -329,6 +350,9 @@ def main():
     conn = sqlite3.connect(DB_PATH, timeout=20)
     conn.execute("PRAGMA busy_timeout = 5000")
     seed_quota_groups_if_empty(conn)
+    reset_count = reset_expired_force_allow(conn, today_str)
+    if reset_count > 0:
+        print(f"[DAILY RESET] 已將 {reset_count} 個跨日「今日放行」群組恢復為自動計時")
 
     settings = load_quota_settings(conn)
     all_blocked_domains = set()
@@ -357,6 +381,8 @@ def main():
         extra = get_extra_minutes_today(conn, group_name, today_str)
         total_limit = max(0, base_limit + extra)
         force_mode = group["force_mode"]
+        if force_mode == "force_allow" and group.get("force_mode_date") != today_str:
+            force_mode = "auto"
 
         print(
             f"[{group_name}] 模式:{force_mode} | 已用: {used} / 總上限: {total_limit} 分鐘 "
