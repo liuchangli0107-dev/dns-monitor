@@ -79,6 +79,18 @@ def reset_expired_force_allow(conn, today_str):
     cursor = conn.cursor()
     cursor.execute(
         """
+        SELECT 1 FROM quota_groups
+        WHERE force_mode = 'force_allow'
+          AND (force_mode_date IS NULL OR force_mode_date != ?)
+        LIMIT 1
+        """,
+        (today_str,),
+    )
+    if not cursor.fetchone():
+        return 0
+
+    cursor.execute(
+        """
         UPDATE quota_groups
         SET force_mode = 'auto',
             force_mode_date = NULL,
@@ -646,15 +658,29 @@ def evaluate_groups_and_collect_blocks(conn, settings, quota_groups, today_str, 
     return all_blocked_domains, all_blocked_patterns, usage_items
 
 
+def needs_schema_upgrade(conn):
+    cursor = conn.cursor()
+    cursor.execute("PRAGMA table_info(quota_groups)")
+    cols = [row[1] for row in cursor.fetchall()]
+    if "force_mode_date" not in cols:
+        return True
+    cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota_pending_actions'")
+    return cursor.fetchone() is None
+
+
 def main():
     now = datetime.now()
     today_str = now.strftime("%Y-%m-%d")
     today_start = f"{today_str} 00:00:00"
     is_weekend = now.weekday() >= 5  # 5=週六, 6=週日
 
-    ensure_schema(DB_PATH)
-    conn = sqlite3.connect(DB_PATH, timeout=20)
-    conn.execute("PRAGMA busy_timeout = 5000")
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA busy_timeout = 15000")
+    if needs_schema_upgrade(conn):
+        conn.close()
+        ensure_schema(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=30)
+        conn.execute("PRAGMA busy_timeout = 15000")
     seed_quota_groups_if_empty(conn)
     reset_count = reset_expired_force_allow(conn, today_str)
     if reset_count > 0:
